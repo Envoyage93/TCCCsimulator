@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Prehospital Combat Trauma Simulator (MVP)</title>
+<style>
+  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; margin: 16px; }
+  h1 { margin: 0 0 8px; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  .card { border: 1px solid #ddd; border-radius: 8px; padding: 12px; }
+  label { font-size: 14px; }
+  button { padding: 8px 12px; border: 1px solid #ccc; border-radius: 6px; background: #f7f7f7; cursor: pointer; }
+  button:active { transform: translateY(1px); }
+  .vitals { display: grid; grid-template-columns: repeat(6, minmax(90px, 1fr)); gap: 8px; }
+  .vital { background: #fafafa; border: 1px solid #eee; border-radius: 6px; padding: 8px; text-align: center; }
+  .log { height: 180px; overflow: auto; border: 1px solid #eee; padding: 8px; background: #fcfcfc; }
+</style>
+</head>
+<body>
+<h1>Prehospital Combat Trauma Simulator (MVP)</h1>
+
+<div class="row card">
+  <div>
+    <label>MOI:
+      <select id="moi">
+        <option value="blast">Blast + Amputation</option>
+        <option value="gsw_torso">GSW Torso</option>
+        <option value="mvc">MVC Polytrauma</option>
+      </select>
+    </label>
+  </div>
+  <div>
+    <label>Mass (kg):
+      <input id="mass" type="number" value="80" min="40" max="140" />
+    </label>
+  </div>
+  <div>
+    <label>Altitude:
+      <select id="alt">
+        <option value="sea">Sea level</option>
+        <option value="5k">~5,000 ft</option>
+        <option value="10k">~10,000 ft</option>
+      </select>
+    </label>
+  </div>
+  <div>
+    <label>Ambient Temp:
+      <select id="temp">
+        <option value="warm">Warm (25°C)</option>
+        <option value="cool">Cool (10°C)</option>
+        <option value="cold">Cold (0°C)</option>
+      </select>
+    </label>
+  </div>
+  <div>
+    <button id="start">Start</button>
+    <button id="pause">Pause</button>
+    <button id="reset">Reset</button>
+  </div>
+</div>
+
+<div class="row">
+  <div class="card" style="flex:1; min-width: 300px;">
+    <h3>Vitals</h3>
+    <div class="vitals" id="vitals"></div>
+  </div>
+  <div class="card" style="flex:1; min-width: 300px;">
+    <h3>Interventions</h3>
+    <div class="row">
+      <button data-drug="ketamine_iv">Ketamine IV 20 mg</button>
+      <button data-drug="fentanyl_iv">Fentanyl IV 50 μg</button>
+      <button data-drug="txa">TXA 1 g IV</button>
+      <button data-drug="epi_push">Epi IV small push</button>
+    </div>
+    <div class="row">
+      <button id="wb250">Whole Blood 250 mL</button>
+      <button id="cryst500">Crystalloid 500 mL</button>
+      <button id="tourniquet">Apply Tourniquet</button>
+      <button id="occl">Occlusive Dressing</button>
+    </div>
+    <h4>Event Log</h4>
+    <div class="log" id="log"></div>
+  </div>
+</div>
+
+<script>
+(() => {
+  // ------- Simple utilities -------
+  const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+  const rnd = (sd)=> (Math.random()*2-1)*sd;
+
+  // ------- Baselines & MOI -------
+  const MOI = {
+    blast:     { bleed: 0.8, external: true, pain: 9, tbi:false },
+    gsw_torso: { bleed: 0.6, external: false, pain: 8, tbi:false },
+    mvc:       { bleed: 0.3, external: false, pain: 7, tbi:Math.random()<0.3 },
+  };
+
+  // ------- Patient object -------
+  function createPatient({moiKey, kg, altitude, ambient}) {
+    const moi = MOI[moiKey];
+    const altFactor = altitude === 'sea' ? 0 : (altitude === '5k' ? -2 : -5); // SpO2 drop
+    const tempLoss = ambient === 'warm' ? 0 : (ambient === 'cool' ? -0.5 : -1.0); // hypothermia tendency
+
+    return {
+      t: 0, // minutes
+      kg,
+      // physiology
+      HR: 110 + rnd(3),
+      MAP: 70 + rnd(3),
+      RR: 22 + rnd(1.5),
+      SpO2: clamp(94 + altFactor + rnd(1.5), 70, 100),
+      Temp: 36.0 + tempLoss,
+      Pain: moi.pain,
+      GCS: 14 - (moi.tbi ? 2 : 0),
+      VolFrac: 0.85 - moi.bleed*0.05, // 1.0 = normal blood volume
+      catechol: 0.6, // endogenous stress 0..1
+      bleedRate: moi.bleed, // 0..1
+      externalBleed: moi.external,
+      tTourniquet: null,
+      tTXA: null,
+      txaActive: false,
+      // drug compartments (amount in mg or ug or "arbitrary effect units")
+      drugs: {
+        ketamine: 0,
+        fentanyl: 0,
+        epi: 0,
+      },
+      // elimination rates per minute (ke)
+      ke: {
+        ketamine: 0.35/60, // h^-1 -> min^-1
+        fentanyl: 0.5/60,
+        epi: 5/60, // very fast
+      },
+      // effect scaling (very simplified)
+      pd: {
+        ketamine: { painEmax: 6, EC50: 30 },   // mg effect scaling
+        fentanyl: { painEmax: 7, EC50: 0.075 },// mg (50 mcg = 0.05 mg)
+        epi:      { mapBoost: 8, hrBoost: 10, EC50: 0.05 }, // mg
+      },
+      // environment meta
+      altitude, ambient
+    };
+  }
+
+  // ------- Interventions -------
+  function giveDrug(p, kind) {
+    if (kind === 'ketamine_iv') {
+      p.drugs.ketamine += 20; // mg
+      log(`Ketamine 20 mg IV`);
+    }
+    if (kind === 'fentanyl_iv') {
+      p.drugs.fentanyl += 0.05; // mg (50 mcg)
+      log(`Fentanyl 50 μg IV`);
+    }
+    if (kind === 'epi_push') {
+      p.drugs.epi += 0.02; // mg small push
+      log(`Epinephrine IV small push`);
+    }
+    if (kind === 'txa') {
+      p.tTXA = p.t;
+      p.txaActive = true;
+      log(`TXA 1 g IV`);
+    }
+  }
+
+  function giveWB(p, ml) {
+    const volGain = ml / (p.kg*70); // 70 mL/kg blood volume
+    p.VolFrac = clamp(p.VolFrac + volGain, 0, 1.05);
+    p.SpO2 = clamp(p.SpO2 + 1.0, 60, 100);
+    p.MAP += 2;
+    log(`Whole blood ${ml} mL`);
+  }
+
+  function giveCrystalloid(p, ml) {
+    const volGain = ml / (p.kg*70);
+    p.VolFrac = clamp(p.VolFrac + volGain*0.7, 0, 1.05);
+    p.MAP += 1.5;
+    // dilutional coagulopathy risk:
+    p.bleedRate += 0.02;
+    log(`Crystalloid ${ml} mL`);
+  }
+
+  function tourniquet(p) {
+    if (p.externalBleed) {
+      p.bleedRate *= 0.25;
+      p.tTourniquet = p.t;
+      log(`Tourniquet applied: external bleeding reduced`);
+    } else {
+      log(`Tourniquet: no effect (no external limb hemorrhage)`);
+    }
+  }
+
+  function occlusive(p) {
+    p.SpO2 = clamp(p.SpO2 + 2, 60, 100);
+    log(`Occlusive dressing applied`);
+  }
+
+  // ------- Simulation step (1 minute) -------
+  function step(p) {
+    p.t += 1;
+
+    // Injury progression: bleeding reduces volume
+    const txaFactor = (p.txaActive && p.t - p.tTXA <= 180) ? 0.7 : 1.0; // 30% reduction up to 3 hours
+    const bleedLoss = p.bleedRate * txaFactor * 0.005; // per minute fraction
+    p.VolFrac = clamp(p.VolFrac - bleedLoss, 0, 1.2);
+
+    // Hypothermia creep in cold environments
+    if (p.ambient === 'cold') p.Temp = clamp(p.Temp - 0.02, 30, 37);
+    if (p.ambient === 'cool') p.Temp = clamp(p.Temp - 0.005, 30, 37);
+
+    // Endogenous catecholamines rise with shock & pain
+    const shock = clamp(1 - p.VolFrac, 0, 1);
+    p.catechol = clamp(0.3 + 0.7*shock + 0.05*(p.Pain/10), 0, 1);
+
+    // PK: eliminate drugs
+    for (const k of Object.keys(p.drugs)) {
+      p.drugs[k] = Math.max(0, p.drugs[k] * Math.exp(-p.ke[k]));
+    }
+
+    // PD effects
+    // Pain control (Emax): effect reduces pain
+    const painDropK = p.pd.ketamine.painEmax * (p.drugs.ketamine / (p.drugs.ketamine + p.pd.ketamine.EC50));
+    const painDropF = p.pd.fentanyl.painEmax * (p.drugs.fentanyl / (p.drugs.fentanyl + p.pd.fentanyl.EC50));
+    const painRelief = clamp(painDropK + painDropF, 0, 9);
+    p.Pain = clamp(MOIbaselinePain() - painRelief, 0, 10);
+
+    // Hemodynamics
+    const epiEff = (p.pd.epi.mapBoost * (p.drugs.epi / (p.drugs.epi + p.pd.epi.EC50))) || 0;
+    const hrEpi = (p.pd.epi.hrBoost * (p.drugs.epi / (p.drugs.epi + p.pd.epi.EC50))) || 0;
+
+    // Volume → MAP relationship (simple)
+    const baseMAP = 95 * p.VolFrac; // crude linear
+    const stressMAP = 10 * p.catechol;
+    const tempPenalty = p.Temp < 35 ? -5 : 0;
+
+    p.MAP = clamp(baseMAP + stressMAP + epiEff + rnd(1.5) + tempPenalty, 30, 120);
+
+    // HR = function of catecholamines, pain, and epi; brady if profound shock
+    const shockBrady = (p.MAP < 50) ? -10 : 0;
+    p.HR = clamp(70 + 50*p.catechol + 5*(p.Pain/10) + hrEpi + shockBrady + rnd(2), 40, 160);
+
+    // RR affected by pain & sedation (fentanyl at high effect can depress)
+    const fentEff = p.drugs.fentanyl / (p.drugs.fentanyl + p.pd.fentanyl.EC50);
+    const sedDepress = (fentEff > 0.6) ? -4*(fentEff-0.6)/0.4 : 0; // down to ~ -4
+    p.RR = clamp(14 + 6*p.catechol + 2*(p.Pain/10) + sedDepress + rnd(0.5), 6, 36);
+
+    // SpO2: worsen with shock & altitude; improve with occlusive earlier
+    const altPenalty = (p.altitude === 'sea') ? 0 : (p.altitude === '5k' ? -2 : -5);
+    const shockO2 = -10*shock;
+    p.SpO2 = clamp(98 + altPenalty + shockO2 + rnd(1), 60, 100);
+
+    // GCS: TBI lowers baseline; hypotension lowers further
+    const hypotensionPenalty = p.MAP < 60 ? -1 : 0;
+    p.GCS = clamp(15 - (MOIcurrent().tbi ? 2 : 0) + hypotensionPenalty, 3, 15);
+
+    // Death condition
+    if (p.MAP <= 35 || p.SpO2 <= 65 || p.VolFrac <= 0.5) {
+      log('⚠️ Patient decompensating!');
+    }
+  }
+
+  // Keep MOI baseline pain available (naive approach)
+  let _baselinePain = 8;
+  function MOIbaselinePain() { return _baselinePain; }
+  function MOIcurrent() { return MOI[document.getElementById('moi').value]; }
+
+  // ------- UI wiring -------
+  let patient = null, timer = null;
+
+  const vitalsEl = document.getElementById('vitals');
+  const logEl = document.getElementById('log');
+  const log = (msg) => {
+    const time = patient ? `${patient.t}m` : '0m';
+    logEl.innerHTML = `<div>[${time}] ${msg}</div>` + logEl.innerHTML;
+  };
+
+  function renderVitals(p) {
+    vitalsEl.innerHTML = [
+      v('HR', `${p.HR.toFixed(0)} bpm`),
+      v('MAP', `${p.MAP.toFixed(0)} mmHg`),
+      v('RR', `${p.RR.toFixed(0)} /min`),
+      v('SpO₂', `${p.SpO2.toFixed(0)} %`),
+      v('Temp', `${p.Temp.toFixed(1)} °C`),
+      v('Pain', `${p.Pain.toFixed(0)}/10`),
+      v('GCS', `${p.GCS.toFixed(0)}`),
+      v('Vol', `${(p.VolFrac*100).toFixed(0)} %`),
+    ].join('');
+  }
+  function v(label, val) {
+    return `<div class="vital"><div style="font-weight:700">${label}</div><div>${val}</div></div>`;
+  }
+
+  function start() {
+    if (!patient) init();
+    if (timer) return;
+    timer = setInterval(() => {
+      step(patient);
+      renderVitals(patient);
+    }, 800); // 1 min sim time per 0.8 s real time
+    log('▶️ Simulation started');
+  }
+  function pause() {
+    if (timer) {
+      clearInterval(timer); timer = null;
+      log('⏸️ Simulation paused');
+    }
+  }
+  function reset() {
+    pause(); init(); log('🔄 Reset');
+  }
+
+  function init() {
+    const moiKey = document.getElementById('moi').value;
+    const kg = parseFloat(document.getElementById('mass').value || '80');
+    const altitude = document.getElementById('alt').value;
+    const ambient = document.getElementById('temp').value;
+
+    _baselinePain = MOI[moiKey].pain;
+    patient = createPatient({moiKey, kg, altitude, ambient});
+    renderVitals(patient);
+  }
+
+  // Buttons
+  document.getElementById('start').onclick = start;
+  document.getElementById('pause').onclick = pause;
+  document.getElementById('reset').onclick = reset;
+
+  // Drug buttons
+  document.querySelectorAll('button[data-drug]').forEach(btn => {
+    btn.onclick = () => {
+      if (!patient) init();
+      giveDrug(patient, btn.dataset.drug);
+      renderVitals(patient);
+    };
+  });
+
+  // Other interventions
+  document.getElementById('wb250').onclick = () => { giveWB(patient, 250); renderVitals(patient); };
+  document.getElementById('cryst500').onclick = () => { giveCrystalloid(patient, 500); renderVitals(patient); };
+  document.getElementById('tourniquet').onclick = () => { tourniquet(patient); renderVitals(patient); };
+  document.getElementById('occl').onclick = () => { occlusive(patient); renderVitals(patient); };
+
+  // First render
+  init();
+})();
+</script>
+</body>
+</html>
